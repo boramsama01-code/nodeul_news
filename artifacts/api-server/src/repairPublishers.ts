@@ -16,16 +16,20 @@ if (!Number.isInteger(maximum) || maximum < 0 || maximum > 2000) throw new Error
 const reportFile = option("--report") || join(process.env.DATA_DIR || ".local", "reports", `publisher-repair-${Date.now()}.json`);
 type Row = ArticleData & { id: number };
 let pool: (typeof import("@workspace/db"))["pool"] | undefined;
-let client: { query: NonNullable<typeof pool>["query"]; release: () => void } | undefined;
+let client: ReturnType<typeof import("@workspace/db").createCrawlLockClient> | undefined;
 try {
   let rows: Row[];
   if (input) {
     const snapshot = JSON.parse(await readFile(input, "utf8"));
     rows = (Array.isArray(snapshot) ? snapshot : snapshot.data || snapshot.articles).map((a: Row) => ({ ...a, publishedAt: new Date(a.publishedAt) }));
   } else {
-    ({ pool } = await import("@workspace/db"));
-    client = await pool.connect();
-    const lock = await client.query("SELECT pg_try_advisory_lock(739421) AS acquired");
+    const database = await import("@workspace/db");
+    const { CRAWL_LOCK_KEY } = await import("./lib/crawlLock");
+    pool = database.pool;
+    client = database.createCrawlLockClient();
+    client.on("error", () => console.error("Publisher repair connection lost"));
+    await client.connect();
+    const lock = await client.query("SELECT pg_try_advisory_lock($1) AS acquired", [CRAWL_LOCK_KEY]);
     if (!lock.rows[0].acquired) throw new Error("다른 수집이 실행 중입니다. 완료 후 다시 실행하세요.");
     rows = (await client.query('SELECT id, title, content, url, published_at AS "publishedAt", media_name AS "mediaName", is_negative AS "isNegative", is_self_pr AS "isSelfPR", source FROM articles WHERE deleted_at IS NULL ORDER BY id')).rows;
   }
@@ -59,6 +63,6 @@ try {
   }
   console.log(JSON.stringify({ reportFile, ...report, changes: changes.length }, null, 2));
 } finally {
-  if (client) { await client.query("SELECT pg_advisory_unlock(739421)"); client.release(); }
+  if (client) await client.end();
   if (pool) await pool.end();
 }

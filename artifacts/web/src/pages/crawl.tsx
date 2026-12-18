@@ -17,7 +17,37 @@ import { DownloadCloud, CheckCircle2, Clock, Info, Rss, Globe, CalendarRange, Se
 import { Badge } from "@/components/ui/badge";
 import { Link } from "wouter";
 
-interface RecentJob { id: string; status: string; collected: number; duplicates: number; error: string; createdAt: string; }
+interface RecentJob {
+  id: string; historical?: boolean; status: string; collected: number; duplicates: number;
+  currentSource: string; progress: number; error: string; createdAt: string;
+}
+const jobActive = (job: RecentJob) => job.status === "running" || job.status === "pending";
+const jobLabels: Record<string, string> = {
+  running: "수집 중", pending: "순서 대기", done: "완료", partial: "일부 미확인", interrupted: "중단됨", error: "오류",
+};
+function HistoryItem({job}: {job: RecentJob}) {
+  const active = jobActive(job);
+  const audit = job.historical ?? job.id.startsWith("historical-audit-");
+  const label = jobLabels[job.status] ?? job.status;
+  const period = job.error?.split("\n")[0]?.match(/^수집 기간 (.+)$/)?.[1];
+  const hasCounts = job.collected > 0 || job.duplicates > 0;
+  return <details className="rounded-md border p-3 text-sm">
+    <summary className="cursor-pointer">
+      {audit ? "과거 기사 자동 재점검" : period || "기사 수집"} · {label}
+      {job.status === "running" && job.progress > 0 && ` ${job.progress}%`}
+      <span className="block mt-1 text-xs text-muted-foreground">
+        {new Date(job.createdAt).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })} 시작
+      </span>
+      {active && job.currentSource && <span className="block mt-1">{job.currentSource}</span>}
+      {(hasCounts || !active) && <span className="block mt-1">
+        {active ? "현재까지 " : ""}신규 {job.collected}건 / 중복 {job.duplicates}건
+      </span>}
+    </summary>
+    <p className="mt-2 whitespace-pre-wrap break-words text-muted-foreground">
+      {job.error || (active ? "작업이 끝나면 수집 결과와 미확인 사유가 표시됩니다." : "상세 기록이 없습니다.")}
+    </p>
+  </details>;
+}
 interface SourceFeed { endpoint: string; kind?: string | null; status: string; reason: string; itemCount: number; newest?: string; oldest?: string }
 interface SourceHealth {
   checkedAt: string | null;
@@ -75,7 +105,7 @@ export default function Crawl() {
   const queryClient = useQueryClient();
   const { data: configuration } = useQuery<{
     crawlIntervalMinutes: number;
-    deployment?: { cloud: boolean; trial: boolean; schedulerEnabled: boolean };
+    deployment?: { cloud: boolean; trial: boolean; schedulerEnabled: boolean; historicalAuditEnabled?: boolean };
   }>({
     queryKey: ["settings"],
     queryFn: async () => {
@@ -88,6 +118,7 @@ export default function Crawl() {
 
   const { data: recentJobs, isError: historyError, refetch: refreshHistory } = useQuery<RecentJob[]>({
     queryKey: ["crawl-recent"],
+    refetchInterval: query => query.state.data?.some(jobActive) ? 8_000 : false,
     queryFn: async () => {
       const response = await fetch("/api/crawl/recent");
       if (!response.ok) throw new Error("수집 이력 조회 실패");
@@ -103,6 +134,9 @@ export default function Crawl() {
   const [bulkEndDate, setBulkEndDate] = useState(todayKst);
 
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  useEffect(() => {
+    if (activeJobId) void queryClient.invalidateQueries({queryKey:["crawl-recent"]});
+  }, [activeJobId, queryClient]);
   const [activeMode, setActiveMode] = useState<JobMode>("manual");
   const [showCompletionModal, setShowCompletionModal] = useState(false);
   const [finalStats, setFinalStats] = useState<{ collected: number; duplicates: number; total: number } | null>(null);
@@ -239,7 +273,9 @@ export default function Crawl() {
         <div>
           <span className="font-medium">{manualCloud ? "버튼을 눌러 수집" : "수집 방식"}</span>
           <span className="text-muted-foreground ml-1.5">— {manualCloud
-            ? "날짜를 선택하고 아래 수집 버튼을 누를 때만 실행합니다. 접속하거나 서버가 깨어날 때 자동으로 수집하지 않습니다. 긴 수집은 이 화면을 열어두고 완료를 확인해 주세요."
+            ? configuration?.deployment?.historicalAuditEnabled
+              ? "날짜를 선택해 수집을 요청하세요. 과거 기사 자동 재점검이 진행 중이면 현재 월을 마친 뒤 요청한 수집을 시작합니다."
+              : "날짜를 선택하고 아래 수집 버튼을 눌러 주세요. 긴 수집은 이 화면을 열어두고 완료를 확인해 주세요."
             : configuration
               ? `자동 수집 프로그램이 실행 중일 때는 ${configuration.crawlIntervalMinutes}분 간격으로 최근 기간을 확인합니다. 아래 이력에서 실제 실행 여부를 확인하세요.`
               : "설정 화면에서 자동 수집 여부를 확인할 수 있습니다. 아래 버튼으로 필요한 기간을 직접 수집할 수 있습니다."}</span>
@@ -254,10 +290,7 @@ export default function Crawl() {
         <CardContent className="space-y-3">
           {historyError && <p role="alert">수집 이력을 불러오지 못했습니다. 서버 연결을 확인하세요.</p>}
           {recentJobs?.length === 0 && <p className="text-sm text-muted-foreground">아직 실행 이력이 없습니다. 아래에서 기간을 선택해 수집을 시작하세요.</p>}
-          {recentJobs?.map(job => <details key={job.id} className="rounded-md border p-3 text-sm">
-            <summary className="cursor-pointer">{new Date(job.createdAt).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })} · {job.status === "done" ? "완료" : job.status === "partial" ? "일부 미확인" : job.status === "interrupted" ? "중단됨" : job.status === "error" ? "오류" : "수집 중"} · 신규 {job.collected}건 / 중복 {job.duplicates}건</summary>
-            <p className="mt-2 whitespace-pre-wrap break-words text-muted-foreground">{job.error || "실행 중이거나 상세 진단이 없는 이전 작업입니다."}</p>
-          </details>)}
+          {recentJobs?.map(job => <HistoryItem key={job.id} job={job} />)}
         </CardContent>
       </Card>
 

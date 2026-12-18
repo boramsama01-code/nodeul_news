@@ -39,7 +39,7 @@ async function shutdown(signal: string): Promise<void> {
   if (unfinished.length) {
     // Only this process's jobs: another instance may be running its own.
     await pool.query(
-      "UPDATE crawl_jobs SET status='interrupted', error=concat_ws(E'\\n', NULLIF(error,''), '종료 신호로 중단됨: 이 기간은 다시 수집해야 합니다.'), updated_at=now() WHERE id = ANY($1) AND status='running'",
+      "UPDATE crawl_jobs SET status='interrupted', error=concat_ws(E'\\n', NULLIF(error,''), '종료 신호로 중단됨: 이 기간은 다시 수집해야 합니다.'), updated_at=now() WHERE id = ANY($1) AND status IN ('running','pending')",
       [unfinished],
     ).catch((error) => logger.error({ error: String(error) }, "Could not mark interrupted jobs"));
   }
