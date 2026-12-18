@@ -67,16 +67,31 @@ async function executeCrawlJob(
 
   await database
     .update(crawlJobsTable)
-    .set({ currentSource: dependencies.alternative ? "언론사 자체검색 + 다음 검색으로 보완 중…" : "네이버 API·웹 + 다음 웹 + RSS 수집 중…", progress: 5 })
+    .set({ currentSource: dependencies.reviewOnly ? "대기 후보 재확인 중…" : dependencies.alternative ? "언론사 자체검색 + 다음 검색으로 보완 중…" : "네이버 뉴스 API 확인 중…", progress: 5 })
     .where(eq(crawlJobsTable.id, jobId));
 
-  logger.info({ jobId }, "Starting paced crawl: Naver API + Daum API + RSS sources");
+  logger.info({ jobId, startDate, endDate }, "Starting paced crawl");
+  const stage = async (currentSource: string, progress: number) => {
+    if (!dependencies.reviewOnly) {
+      await database.update(crawlJobsTable).set({ currentSource, progress }).where(eq(crawlJobsTable.id, jobId))
+        .catch(() => logger.warn({jobId}, "Failed to display crawl stage"));
+    }
+  };
 
   const [naverApiRes, naverWebRes, daumRes, rssRes] = await settleSequentially([
     () => crawlSources.naver(startDate, endDate),
-    () => dependencies.db || dependencies.reviewOnly ? crawlSources.naverWeb(startDate, endDate) : crawlDateChunks("네이버 웹", crawlSources.naverWeb, startDate, endDate),
-    () => dependencies.db || dependencies.reviewOnly ? crawlSources.daum(startDate, endDate) : crawlDateChunks("다음", crawlSources.daum, startDate, endDate),
-    () => crawlSources.all(startDate, endDate),
+    async () => {
+      if (!dependencies.alternative) await stage("네이버 뉴스 웹검색 중…", 10);
+      return dependencies.db || dependencies.reviewOnly ? crawlSources.naverWeb(startDate, endDate) : crawlDateChunks("네이버 웹", crawlSources.naverWeb, startDate, endDate);
+    },
+    async () => {
+      await stage("다음 뉴스 웹검색 중…", 25);
+      return dependencies.db || dependencies.reviewOnly ? crawlSources.daum(startDate, endDate) : crawlDateChunks("다음", crawlSources.daum, startDate, endDate);
+    },
+    async () => {
+      await stage(dependencies.alternative ? "언론사 자체검색 중…" : "구글뉴스·언론사 RSS·자체검색 확인 중…", 35);
+      return crawlSources.all(startDate, endDate);
+    },
   ], dependencies.db || dependencies.reviewOnly ? 0 : 2000);
 
   const naverApiResults = naverApiRes.status === "fulfilled" ? naverApiRes.value : [];
@@ -188,7 +203,7 @@ async function executeCrawlJob(
       total: articles.length,
       collected: totalCollected,
       duplicates: totalDuplicates,
-      error: [sourceCounts, `필터 제외 ${filtered}, 저장 실패 ${insertFailures}`, review.summary(), existingArticles.summary(), ...(crawlWarnings.getStore() ?? [])].join("\n"),
+      error: [`수집 기간 ${startDate} ~ ${endDate}`, sourceCounts, `필터 제외 ${filtered}, 저장 실패 ${insertFailures}`, review.summary(), existingArticles.summary(), ...(crawlWarnings.getStore() ?? [])].join("\n"),
     })
     .where(eq(crawlJobsTable.id, jobId));
 

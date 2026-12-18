@@ -13,6 +13,7 @@ import { runCrawlJob } from "../lib/crawlOrchestrator";
 import { runBulkCrawlJob } from "../lib/bulkCrawlOrchestrator";
 import { logger } from "../lib/logger";
 import { isShuttingDown, startTrackedJob } from "../lib/lifecycle";
+import { isHistoricalJob } from "../lib/crawlLock";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { readRelevanceReviews } from "../lib/relevanceReview";
@@ -58,7 +59,7 @@ router.post("/crawl/provider-probe", async (req, res) => {
 });
 router.get("/crawl/recent", async (_req, res) => {
   const jobs = await db.select().from(crawlJobsTable).orderBy(desc(crawlJobsTable.createdAt)).limit(10);
-  res.json(jobs);
+  res.json(jobs.map(job => ({...job, historical: isHistoricalJob(job.id)})));
 });
 
 // POST /crawl/start
@@ -83,8 +84,8 @@ router.post("/crawl/start", async (req, res): Promise<void> => {
       duplicates: 0,
       total: 0,
       progress: 0,
-      currentSource: "",
-      error: "",
+      currentSource: "수집 준비 중…",
+      error: `수집 기간 ${startDate} ~ ${endDate}`,
     });
   } catch (err) {
     logger.error({ err, jobId }, "Unable to create crawl job");
@@ -128,8 +129,8 @@ router.post("/crawl/bulk-start", async (req, res): Promise<void> => {
       duplicates: 0,
       total: 0,
       progress: 0,
-      currentSource: "",
-      error: "",
+      currentSource: "대량 수집 준비 중…",
+      error: `수집 기간 ${startDate} ~ ${endDate}`,
     });
   } catch (err) {
     logger.error({ err, jobId }, "Unable to create bulk crawl job");

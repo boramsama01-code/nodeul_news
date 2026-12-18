@@ -6,7 +6,7 @@ import { db } from "@workspace/db";
 import { articlesTable, crawlJobsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { withCrawlLock } from "./crawlLock";
-import { crawlWarnings, decideJobStatus, validateDateRange, warnSource } from "./crawlRuntime";
+import { crawlWarnings, decideJobStatus, validateDateRange, warnSource, type CrawlJobStatus } from "./crawlRuntime";
 import { logger } from "./logger";
 import {
   isValidUrl,
@@ -18,7 +18,15 @@ import { enrichArticles } from "./publisherResolver";
 import { withBulkFeedCache } from "./rssFeedCache";
 import { withGoogleRssPolicy } from "./googleRssPolicy";
 
+// An automated month is a step of the parent audit, not a standalone UI job.
+// The audit owns its row, including the running state between monthly steps.
+export interface AuditMonthReporter {
+  record(article: ArticleData, result: "collected" | "duplicates" | "refreshed"): void;
+  finish(status: CrawlJobStatus, details: string): void;
+}
+
 export interface BulkCrawlJobDependencies {
+  audit?: AuditMonthReporter;
   db?: typeof db;
   analyzeArticleSentiment?: typeof analyzeArticleSentiment;
   crawlAllSources?: typeof crawlAllSources;
@@ -85,6 +93,7 @@ async function executeBulkCrawlJob(
   logger.info({ jobId, totalMonths, startDate, endDate }, "Starting bulk crawl");
 
   const database = dependencies.db ?? db;
+  const audit = dependencies.audit;
   const analyze = dependencies.analyzeArticleSentiment ?? analyzeArticleSentiment;
   const crawlSources = {
     all: dependencies.crawlAllSources ?? crawlAllSourcesPaced,
@@ -114,7 +123,7 @@ async function executeBulkCrawlJob(
 
   let naverApiAll: ArticleData[] = [];
   if (!dependencies.db || dependencies.crawlNaverNews) {
-    await database.update(crawlJobsTable).set({ currentSource: "네이버 공식 API 최신 1,000건 범위 확인 중…", progress: 2 }).where(eq(crawlJobsTable.id, jobId));
+    if (!audit) await database.update(crawlJobsTable).set({ currentSource: "네이버 공식 API 최신 1,000건 범위 확인 중…", progress: 2 }).where(eq(crawlJobsTable.id, jobId));
     try {
       // The official API has no date parameter. Fetch its bounded result set
       // once for the entire job, then assign accepted rows to each month.
@@ -129,7 +138,7 @@ async function executeBulkCrawlJob(
     const month = months[i]!;
     const monthProgress = Math.round((i / totalMonths) * 90);
 
-    await database
+    if (!audit) await database
       .update(crawlJobsTable)
       .set({
         currentSource: `[${i + 1}/${totalMonths}] ${month.label} 수집 중…`,
@@ -172,13 +181,22 @@ async function executeBulkCrawlJob(
 
     for (const [articleIndex, candidate] of articles.entries()) {
       let article = candidate;
+      const original = rawArticles[articleIndex] ?? candidate;
       if (!isValidUrl(article.url) || !Number.isFinite(article.publishedAt.getTime())) continue;
       const reviewExisting = existingArticles.needsReview(article);
       if (reviewExisting) article = (await review.assess(article)).article;
-      try { if (await existingArticles.refresh(article)) { totalRefreshed++; await review.delivered(article); continue; } }
+      try {
+        if (await existingArticles.refresh(article)) {
+          totalRefreshed++;
+          audit?.record(original, "refreshed");
+          await review.delivered(article);
+          continue;
+        }
+      }
       catch (err) { insertFailures++; logger.error({err}, "Failed to refresh existing article"); continue; }
       if (await existingArticles.duplicate(article, rawArticles[articleIndex]?.url)) {
         totalDuplicates++;
+        audit?.record(original, "duplicates");
         if (!reviewExisting) await review.delivered(article);
         continue;
       }
@@ -200,6 +218,7 @@ async function executeBulkCrawlJob(
           source: article.source,
         });
         totalCollected++;
+        audit?.record(original, "collected");
         existingArticles.remember(article);
         await review.delivered(article);
       } catch (err: unknown) {
@@ -207,6 +226,7 @@ async function executeBulkCrawlJob(
         const code = error.code ?? error.cause?.code;
         if (code === "23505" || code === "P2002") {
           totalDuplicates++;
+          audit?.record(original, "duplicates");
         } else {
           insertFailures++;
           logger.error({ err }, "Failed to insert article");
@@ -217,7 +237,7 @@ async function executeBulkCrawlJob(
     // Preserve the actual collection source; do not synthesize publisher rows.
 
     const progressAfterMonth = Math.round(((i + 1) / totalMonths) * 90);
-    await database
+    if (!audit) await database
       .update(crawlJobsTable)
       .set({
         collected: totalCollected,
@@ -236,16 +256,19 @@ async function executeBulkCrawlJob(
   await review.flush().catch(() => {});
   const pending = review.pendingCount?.() ?? 0;
   if (pending > 0) warnSource("원문 확인", `관련성 확인 대기 ${pending}건: 저장되지 않음`);
-  await database
+  const status = decideJobStatus({ insertFailures, candidates, warnings: crawlWarnings.getStore() ?? [] });
+  const details = [`수집 기간 ${startDate} ~ ${endDate}`, `후보 ${candidates}, 저장 실패 ${insertFailures}`, review.summary(), ...monthSummaries, existingArticles.summary(), ...(crawlWarnings.getStore() ?? [])].join("\n");
+  if (audit) audit.finish(status, details);
+  else await database
     .update(crawlJobsTable)
     .set({
-      status: decideJobStatus({ insertFailures, candidates, warnings: crawlWarnings.getStore() ?? [] }),
+      status,
       progress: 100,
       currentSource: "",
       total: totalCollected + totalDuplicates + totalRefreshed,
       collected: totalCollected,
       duplicates: totalDuplicates,
-      error: [`수집 기간 ${startDate} ~ ${endDate}`, `후보 ${candidates}, 저장 실패 ${insertFailures}`, review.summary(), ...monthSummaries, existingArticles.summary(), ...(crawlWarnings.getStore() ?? [])].join("\n"),
+      error: details,
     })
     .where(eq(crawlJobsTable.id, jobId));
 

@@ -216,6 +216,7 @@ async function fetchNaverNewsPage(
     "https://openapi.naver.com/v1/search/news.json",
     {
       params: { query, display, start, sort: "date" },
+      maxRedirects: 0,
       headers: {
         "X-Naver-Client-Id": clientId,
         "X-Naver-Client-Secret": clientSecret,
@@ -265,6 +266,7 @@ export interface NaverApiQueryCoverage {
   capped: boolean;
   complete: boolean;
   error?: string;
+  httpStatus?: number;
 }
 
 export interface NaverApiCoverage {
@@ -293,6 +295,7 @@ async function crawlNaverQuery(
   let exhausted = false;
   let capped = false;
   let error: string | undefined;
+  let httpStatus: number | undefined;
 
   for (let pageStart = 1; pageStart <= 1000; pageStart += display) {
     try {
@@ -343,9 +346,13 @@ async function crawlNaverQuery(
       if (pageStart === 901) { capped = !reachedRequestedStart; break; }
       await new Promise((r) => setTimeout(r, 150));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const status = (err as { response?: { status?: number } })?.response?.status;
-      error = `HTTP ${status ?? "network"}, page ${pageStart}: ${msg}`;
+      // Only report the status. Request objects and error messages can include credentials.
+      httpStatus = (err as { response?: { status?: number } })?.response?.status;
+      error = httpStatus === 401
+        ? "HTTP 401 인증 거절. 설정에서 네이버 Client ID와 Client Secret을 확인해 주세요."
+        : httpStatus === 403
+          ? "HTTP 403 접근 거절. 네이버 개발자 센터에서 검색 API 이용 권한을 확인해 주세요."
+          : `${httpStatus ? `HTTP ${httpStatus}` : "네트워크 오류"} (시작 위치 ${pageStart})`;
       warnSource("네이버 API", `"${query}" ${error}`);
       break;
     }
@@ -363,6 +370,7 @@ async function crawlNaverQuery(
     capped,
     complete: !error && !capped && (reachedRequestedStart || exhausted),
     error,
+    httpStatus,
   };
   if (capped) {
     const oldestDay = oldest ? kstDate(oldest) : "확인 불가";
@@ -390,23 +398,31 @@ export async function crawlNaverNews(
 
   const allResults: ArticleData[] = [];
   const queries: NaverApiQueryCoverage[] = [];
+  let authFailure: NaverApiQueryCoverage | undefined;
   for (const query of NAVER_QUERIES) {
     const result = await crawlNaverQuery(query, startDate, endDate, clientId, clientSecret);
     allResults.push(...result.articles);
     queries.push(result.coverage);
+    // All keywords use the same credentials. Keep already fetched candidates.
+    if (result.coverage.httpStatus === 401 || result.coverage.httpStatus === 403) {
+      authFailure = result.coverage;
+      break;
+    }
   }
   const coverage: NaverApiCoverage = { startDate, endDate, queries };
   options.onCoverage?.(coverage);
   const incomplete = queries.filter((query) => !query.complete);
-  const reason = queries.map((query) => {
+  const failed = queries.filter((query) => query.error);
+  const reason = authFailure?.error ?? queries.map((query) => {
+    if (query.error) return `${query.query}: ${query.error}`;
     const oldest = query.oldest ? kstDate(new Date(query.oldest)) : "결과 없음";
-    return `${query.query}: ${query.complete ? "요청 시작일까지 확인" : query.capped ? "1,000건 상한" : query.error ? "요청 오류" : "일부 확인"} (가장 오래된 결과 ${oldest}, 채택 ${query.accepted}건)`;
+    return `${query.query}: ${query.complete ? "요청 시작일까지 확인" : query.capped ? "1,000건 상한" : "일부 확인"} (가장 오래된 결과 ${oldest}, 채택 ${query.accepted}건)`;
   }).join(" · ");
   await recordProviderHealth("naver_api", {
-    status: incomplete.length ? "limited" : "ok",
+    status: authFailure || failed.length === queries.length ? "error" : incomplete.length ? "limited" : "ok",
     reason,
     checkedAt: new Date().toISOString(),
-    httpStatus: 200,
+    httpStatus: authFailure?.httpStatus ?? (failed.length ? failed[0]?.httpStatus : 200),
   });
   logger.info({ total: allResults.length, coverage }, "Naver News crawl complete");
   return uniqueCandidates(allResults);

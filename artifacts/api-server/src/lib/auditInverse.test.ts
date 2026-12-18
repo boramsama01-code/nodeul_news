@@ -146,13 +146,25 @@ test("R8 RSS dates with a KST suffix or Korean dotted format are kept; impossibl
   assert.equal(parseRssPublishedAt({ pubDate: "Sun, 31 Feb 2025 10:00:00 +0900" }), null);
 });
 
-test("R9 settings work without a password and still persist encrypted API keys", async () => {
+test("R9 settings verify keys before replacing encrypted configuration without a password", async (t) => {
   const { pool } = await import("@workspace/db");
   const original = pool.query;
   const previousBackend = process.env.STATE_BACKEND;
   process.env.STATE_BACKEND = "postgres";
   process.env.CONFIG_ENCRYPTION_KEY = "audit-fixture-key-audit-fixture-key-0000";
   const saved = new Map<string, unknown>();
+  let validationStatus = 200;
+  let attempts = 0;
+  t.mock.method(axios, "get", async (url: string, options: { maxRedirects: number; params: { display: number } }) => {
+    attempts++;
+    assert.equal(url, "https://openapi.naver.com/v1/search/news.json");
+    assert.equal(options.maxRedirects, 0);
+    assert.equal(options.params.display, 1);
+    if (validationStatus !== 200) {
+      throw Object.assign(new Error("private-fixture"), { response: { status: validationStatus } });
+    }
+    return { status: 200, data: { items: [] } };
+  });
   pool.query = (async (sql: string, params: unknown[]) => {
     if (sql.startsWith("INSERT INTO app_state")) saved.set(String(params[0]), params[1]);
     return { rows: [] };
@@ -162,13 +174,13 @@ test("R9 settings work without a password and still persist encrypted API keys",
     const { IncomingMessage, ServerResponse } = await import("node:http");
     const { Socket } = await import("node:net");
     const call = (method: string, url: string, body: unknown, headers: Record<string, string> = {}) =>
-      new Promise<{ status: number; cookie?: string }>((resolve) => {
+      new Promise<{ status: number; cookie?: string; body: string }>((resolve) => {
         const req = new IncomingMessage(new Socket());
         const text = JSON.stringify(body);
         req.method = method; req.url = url;
         req.headers = { host: "nodeul-news.onrender.com", "content-type": "application/json", "content-length": String(Buffer.byteLength(text)), ...headers };
         const res = new ServerResponse(req);
-        res.end = ((() => { const cookie = res.getHeader("set-cookie"); resolve({ status: res.statusCode, cookie: cookie ? String(cookie) : undefined }); return res; }) as never);
+        res.end = (((chunk: unknown) => { const cookie = res.getHeader("set-cookie"); resolve({ status: res.statusCode, cookie: cookie ? String(cookie) : undefined, body: String(chunk) }); return res; }) as never);
         app(req, res);
         req.push(text); req.push(null);
       });
@@ -178,10 +190,26 @@ test("R9 settings work without a password and still persist encrypted API keys",
     assert.equal(process.env.NAVER_CLIENT_ID, "owner-id");
     assert.equal(saved.has("runtime-config"), true);
     assert.ok(!JSON.stringify(saved.get("runtime-config")).includes("owner-secret"));
+    assert.equal(attempts, 1);
+    const encrypted = saved.get("runtime-config");
+    const health = saved.get("provider-health");
+    assert.equal(JSON.parse(String(health)).naver_api.status, "ok");
+    for (const status of [401, 403, 503]) {
+      validationStatus = status;
+      const rejected = await call("POST", "/api/settings/naver-key", { clientId: "invalid", clientSecret: "private-fixture" });
+      assert.equal(rejected.status, status === 503 ? 503 : 400);
+      assert.match(rejected.body, /기존 설정은 유지했습니다/);
+      assert.doesNotMatch(rejected.body, /private-fixture|owner-secret/);
+      assert.equal(saved.get("runtime-config"), encrypted);
+      assert.equal(saved.get("provider-health"), health);
+      assert.equal(process.env.NAVER_CLIENT_ID, "owner-id");
+      assert.equal(process.env.NAVER_CLIENT_SECRET, "owner-secret");
+    }
     assert.equal((await call("POST", "/api/settings/naver-key", { clientId: "", clientSecret: "" })).status, 400);
     assert.equal((await call("POST", "/api/crawl/start", { startDate: "bad", endDate: "bad" })).status, 400);
     assert.equal((await call("POST", "/api/articles/import-urls", { urls: [] })).status, 400);
     assert.equal((await call("POST", "/api/settings/naver-key", { clientId: "other", clientSecret: "other-secret" }, { origin: "https://untrusted.example" })).status, 403);
+    assert.equal(attempts, 4);
     assert.equal(process.env.NAVER_CLIENT_ID, "owner-id");
   } finally {
     pool.query = original;

@@ -19,4 +19,23 @@ export const pool = new Pool({
 pool.on("error", () => console.error("Database idle connection failed; the next request will reconnect."));
 export const db = drizzle(pool, { schema });
 
+// Session advisory locks must use a direct PostgreSQL connection. Neon's
+// pooled endpoint uses transaction pooling, which can change the backend
+// session between queries while a crawl is still running.
+export function crawlLockConnectionString(connectionString: string): string {
+  const url = new URL(connectionString);
+  if (!/^[^.]+-pooler\..+\.neon\.tech$/i.test(url.hostname)) return connectionString;
+  url.hostname = url.hostname.replace(/-pooler\./i, ".");
+  return url.toString();
+}
+
+export function createCrawlLockClient(): pg.Client {
+  return new pg.Client({
+    connectionString: crawlLockConnectionString(process.env.DATABASE_URL!),
+    connectionTimeoutMillis: 10000,
+    keepAlive: true,
+    application_name: "nodeul-crawl-lock",
+  });
+}
+
 export * from "./schema";

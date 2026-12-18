@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { db, crawlJobsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { pool } from "@workspace/db";
-import { runBulkCrawlJob } from "./bulkCrawlOrchestrator";
+import { runBulkCrawlJob, type AuditMonthReporter } from "./bulkCrawlOrchestrator";
 import { auditDirectRssFeeds } from "./rssHealthAudit";
 import { backfillUnknownPublishers } from "./publisherResolver";
 import { withCrawlLock } from "./crawlLock";
@@ -31,6 +32,10 @@ export interface HistoricalAuditProgress {
   failedCrawlMonths: Record<string, string>;
   failedPublisherMonths: Record<string, string>;
   crawlAttempts: Record<string, number>;
+  // Only incomplete months need retry accounting. Older v3 checkpoints only
+  // counted completed months and had no candidate history for partial ones.
+  countedOccurrences?: Record<string, Record<string, number>>;
+  untrackedMonths?: string[];
   collected: number;
   duplicates: number;
   publisherScanned: number;
@@ -82,6 +87,7 @@ function newProgress(startDate: string, endDate: string): HistoricalAuditProgres
     failedCrawlMonths: {},
     failedPublisherMonths: {},
     crawlAttempts: {},
+    countedOccurrences: {},
     collected: 0,
     duplicates: 0,
     publisherScanned: 0,
@@ -102,6 +108,47 @@ export function validProgress(
 async function saveProgress(key: string, progress: HistoricalAuditProgress): Promise<void> {
   progress.updatedAt = new Date().toISOString();
   await writeState(key, progress);
+}
+
+// Keep the original route and exact URL distinct. Compare occurrences within
+// each attempt so a retry does not count earlier inserts as fresh duplicates.
+// This affects only audit reporting, never the article insertion decision.
+export function auditMonthReporter(progress: HistoricalAuditProgress, month: string): AuditMonthReporter {
+  if (!progress.countedOccurrences) {
+    progress.untrackedMonths = Object.keys(progress.failedCrawlMonths);
+    progress.countedOccurrences = {};
+  }
+  const months = progress.countedOccurrences;
+  const counted = months[month] ??= {};
+  const attempt = new Map<string, number>();
+  return {
+    record(article, result) {
+      const key = createHash("sha256").update(JSON.stringify([article.source, article.url])).digest("base64url");
+      const occurrence = (attempt.get(key) ?? 0) + 1;
+      attempt.set(key, occurrence);
+      if (occurrence <= (counted[key] ?? 0)) return;
+      counted[key] = occurrence;
+      if (result === "collected") progress.collected++;
+      if (result === "duplicates") progress.duplicates++;
+    },
+    finish(status, details) {
+      if (status === "done") {
+        progress.crawledMonths.push(month);
+        delete progress.failedCrawlMonths[month];
+        delete months[month];
+      } else {
+        progress.failedCrawlMonths[month] = details;
+      }
+    },
+  };
+}
+
+function auditCounts(progress: HistoricalAuditProgress) {
+  return {
+    collected: progress.collected,
+    duplicates: progress.duplicates,
+    total: progress.collected + progress.duplicates,
+  };
 }
 
 async function logCoverage(stage: string, startDate: string, endDate: string): Promise<void> {
@@ -153,9 +200,7 @@ async function ensureJob(jobId: string, progress: HistoricalAuditProgress): Prom
   const initial = {
     status: "running",
     progress: 0,
-    collected: progress.collected,
-    duplicates: progress.duplicates,
-    total: progress.collected + progress.duplicates,
+    ...auditCounts(progress),
     currentSource: "2026년 월별·7일 단위 재점검 준비 중…",
     error: "",
   };
@@ -215,41 +260,36 @@ export async function startConfiguredHistoricalAudit(): Promise<void> {
   }
 
   for (let pass = 1; pass <= 2; pass++) {
-    const pending = months.filter((month) => !progress.crawledMonths.includes(month.key));
+    // On resume, visit months that have not yet had a turn before retrying
+    // early partial months. Equal attempt counts retain chronological order.
+    const pending = months.filter((month) => !progress.crawledMonths.includes(month.key))
+      .sort((a, b) => (progress.crawlAttempts[a.key] ?? 0) - (progress.crawlAttempts[b.key] ?? 0));
     if (pending.length === 0) break;
 
-    for (const month of pending) {
+    for (const [index, month] of pending.entries()) {
       if (isShuttingDown()) { await markInterrupted(jobId); return; }
-      const ordinal = months.findIndex((entry) => entry.key === month.key);
+      const ordinal = months.length - pending.length + index;
       progress.crawlAttempts[month.key] = (progress.crawlAttempts[month.key] ?? 0) + 1;
       await db.update(crawlJobsTable).set({
         status: "running",
-        progress: 5 + Math.floor((ordinal / Math.max(months.length, 1)) * 70),
-        collected: progress.collected,
-        duplicates: progress.duplicates,
+        progress: pass === 1 ? 5 + Math.floor(55 * ordinal / months.length) : 60 + Math.floor(17 * index / pending.length),
+        ...auditCounts(progress),
         currentSource: `${month.label} 재점검 ${pass === 1 ? "" : "재시도 "}(7일 단위 순차 수집)…`,
         error: "",
       }).where(eq(crawlJobsTable.id, jobId));
 
       try {
-        await runBulkCrawlJob(jobId, month.start, month.end);
-        const [monthJob] = await db.select().from(crawlJobsTable).where(eq(crawlJobsTable.id, jobId));
-        if (monthJob?.status === "done") {
-          if (!progress.crawledMonths.includes(month.key)) {
-            progress.crawledMonths.push(month.key);
-            progress.collected += monthJob.collected ?? 0;
-            progress.duplicates += monthJob.duplicates ?? 0;
-          }
-          delete progress.failedCrawlMonths[month.key];
-        } else {
-          progress.failedCrawlMonths[month.key] = monthJob?.error || "월별 수집이 부분 실패했습니다.";
-        }
+        await runBulkCrawlJob(jobId, month.start, month.end, { audit: auditMonthReporter(progress, month.key) });
       } catch (error) {
         progress.failedCrawlMonths[month.key] = error instanceof Error ? error.message : String(error);
         logger.error({ jobId, month: month.key, error: progress.failedCrawlMonths[month.key] }, "Historical month crawl failed");
       }
 
       await saveProgress(stateKey, progress);
+      await db.update(crawlJobsTable).set({
+        ...auditCounts(progress),
+        currentSource: `${month.label} ${progress.failedCrawlMonths[month.key] ? "일부 미확인" : "점검 완료"} · 다음 단계 준비 중…`,
+      }).where(eq(crawlJobsTable.id, jobId));
       await logCoverage(`after-crawl-${month.key}`, month.start, month.end);
       await sleepWithJitter(pass === 1 ? 9000 : 15000, pass === 1 ? 13000 : 22000);
     }
@@ -262,8 +302,7 @@ export async function startConfiguredHistoricalAudit(): Promise<void> {
     await db.update(crawlJobsTable).set({
       status: "running",
       progress: 78 + Math.floor((ordinal / Math.max(months.length, 1)) * 20),
-      collected: progress.collected,
-      duplicates: progress.duplicates,
+      ...auditCounts(progress),
       currentSource: `${month.label} 원문 주소·og:site_name·JSON-LD publisher 보정 중…`,
     }).where(eq(crawlJobsTable.id, jobId));
 
@@ -299,6 +338,7 @@ export async function startConfiguredHistoricalAudit(): Promise<void> {
     `월별 수집 완료 ${progress.crawledMonths.length}/${months.length}`,
     `언론사명 보정 완료 ${progress.publisherMonths.length}/${months.length}`,
     `신규 ${progress.collected}, 중복 ${progress.duplicates}`,
+    progress.untrackedMonths?.length ? `이전 버전에서 일부만 수집한 달의 당시 건수는 집계에서 제외됩니다 (${progress.untrackedMonths.join(", ")}).` : "",
     `언론사명 확인 ${progress.publisherScanned}, 식별 ${progress.publisherResolved}, 미식별 ${progress.publisherUnresolved}, 오류 ${progress.publisherErrors}`,
     incompleteCrawls.length ? `재시도 필요 월: ${incompleteCrawls.join(", ")}` : "",
     incompletePublishers.length ? `언론사 보정 재시도 필요 월: ${incompletePublishers.join(", ")}` : "",
@@ -309,13 +349,11 @@ export async function startConfiguredHistoricalAudit(): Promise<void> {
     // start; the run itself is partial, not an error.
     status: complete ? "done" : "partial",
     progress: 100,
-    collected: progress.collected,
-    duplicates: progress.duplicates,
-    total: progress.collected + progress.duplicates,
+    ...auditCounts(progress),
     currentSource: "",
     error: summary,
   }).where(eq(crawlJobsTable.id, jobId));
 
-  logger.info({ jobId, complete, progress, summary }, "Configured historical audit finished");
+  logger.info({ jobId, complete, summary }, "Configured historical audit finished");
   } finally { releaseJob(); }
 }
