@@ -157,7 +157,8 @@ test("R9 settings verify keys before replacing encrypted configuration without a
   let attempts = 0;
   t.mock.method(axios, "get", async (url: string, options: { maxRedirects: number; params: { display: number } }) => {
     attempts++;
-    assert.equal(url, "https://openapi.naver.com/v1/search/news.json");
+    // Keys may only ever be sent to the two official Naver search services.
+    assert.ok(["https://openapi.naver.com/v1/search/news.json", "https://naverapihub.apigw.ntruss.com/search/v1/news"].includes(url), url);
     assert.equal(options.maxRedirects, 0);
     assert.equal(options.params.display, 1);
     if (validationStatus !== 200) {
@@ -209,7 +210,8 @@ test("R9 settings verify keys before replacing encrypted configuration without a
     assert.equal((await call("POST", "/api/crawl/start", { startDate: "bad", endDate: "bad" })).status, 400);
     assert.equal((await call("POST", "/api/articles/import-urls", { urls: [] })).status, 400);
     assert.equal((await call("POST", "/api/settings/naver-key", { clientId: "other", clientSecret: "other-secret" }, { origin: "https://untrusted.example" })).status, 403);
-    assert.equal(attempts, 4);
+    // 1 accepted, 2 each for 401 and 403 (both services), 1 for 503.
+    assert.equal(attempts, 6);
     assert.equal(process.env.NAVER_CLIENT_ID, "owner-id");
   } finally {
     pool.query = original;

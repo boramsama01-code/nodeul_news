@@ -9,6 +9,7 @@ interface Configuration {
   ai: { configured: boolean };
   crawlIntervalMinutes: number;
   deployment?: { cloud: boolean; trial: boolean; databaseExpiresAt: string | null; schedulerEnabled: boolean; historicalAuditEnabled?: boolean; revision?: string | null };
+  dailyCollection?: { finishedAt: string; status: string; range: { start: string; end: string }; collected: number } | null;
 }
 export default function SettingsPage() {
   const client = useQueryClient();
@@ -43,9 +44,13 @@ export default function SettingsPage() {
     },
   });
   const manualCloud = data?.deployment?.cloud === true && !data.deployment.schedulerEnabled;
-  const manualDescription = data?.deployment?.historicalAuditEnabled
-    ? "정기 수집은 꺼져 있습니다. 서버 시작 시 미완료된 과거 기사 재점검을 자동으로 이어갑니다. 날짜를 지정해 직접 수집할 수도 있습니다."
-    : "데이터 수집 화면에서 날짜를 선택하고 수집 버튼을 누르면 실행합니다.";
+  const daily = data?.dailyCollection;
+  const manualDescription = `매일 아침 한 번, GitHub 예약 실행이 서버를 깨워 최근 기사를 자동으로 수집합니다. ${data?.deployment?.historicalAuditEnabled
+    ? "서버 시작 시 미완료된 과거 기사 재점검도 이어갑니다. "
+    : ""}날짜를 지정해 직접 수집할 수도 있습니다.`;
+  const dailyStatus = daily
+    ? `마지막 자동 수집: ${new Date(daily.finishedAt).toLocaleString("ko-KR", {timeZone:"Asia/Seoul"})} · ${daily.range.start} ~ ${daily.range.end} · 신규 ${daily.collected}건${daily.status === "done" ? "" : daily.status === "partial" ? " (일부 수집처 미확인)" : " (오류)"}`
+    : "마지막 자동 수집: 아직 없음";
   return <div className="space-y-6 max-w-2xl mx-auto">
     <h2 className="text-2xl font-bold">운영 설정</h2>
     {data?.deployment?.revision && <p className="text-sm text-muted-foreground">현재 운영 버전: {data.deployment.revision.slice(0, 7)}</p>}
@@ -59,7 +64,7 @@ export default function SettingsPage() {
       </CardContent></Card>}
     <Card><CardHeader><CardTitle>네이버 API 키 등록</CardTitle></CardHeader>
       <CardContent className="space-y-3">
-        <p className="text-sm">네이버 Client ID와 Client Secret을 입력해 주세요. {data?.deployment?.cloud ? "키는 암호화하여 저장하며 서버가 재시작되어도 유지됩니다." : "키는 이 프로그램의 설정 파일에 저장됩니다."}</p>
+        <p className="text-sm">네이버 Client ID와 Client Secret을 입력해 주세요. 네이버 개발자 센터 키와 네이버 클라우드 API HUB 키를 모두 쓸 수 있습니다. {data?.deployment?.cloud ? "키는 암호화하여 저장하며 서버가 재시작되어도 유지됩니다." : "키는 이 프로그램의 설정 파일에 저장됩니다."}</p>
         <label className="block text-sm">Client ID<Input type="password" autoComplete="off" value={clientId} onChange={e=>setClientId(e.target.value)} /></label>
         <label className="block text-sm">Client Secret<Input type="password" autoComplete="off" value={clientSecret} onChange={e=>setClientSecret(e.target.value)} /></label>
         <Button disabled={saving || !clientId.trim() || !clientSecret.trim()} onClick={saveKeys}>{saving ? "인증 확인 중" : "인증 후 키 저장"}</Button>
@@ -72,7 +77,7 @@ export default function SettingsPage() {
         <p>다음 뉴스: 웹 검색 방식으로 수집하며 카카오 API 키는 필요하지 않습니다.</p>
         <p>구글뉴스·언론사 RSS: 별도 API 키가 필요하지 않습니다.</p>
         <p>감성 분석: {data?.ai.configured ? "AI 사용, 실패 시 규칙 기반 분석" : "무료 규칙 기반 분석"}</p>
-        {manualCloud ? <p>{manualDescription}</p> : <p>자동 수집 간격: {data?.crawlIntervalMinutes ?? "—"}분. 한 번의 수집을 마친 뒤 기다리는 시간입니다. {data?.deployment?.cloud ? "서버 실행 중에 작동합니다." : "수집 프로그램이 실행 중일 때 적용됩니다."}</p>}
+        {manualCloud ? <><p>{manualDescription}</p><p>{dailyStatus}</p></> : <p>자동 수집 간격: {data?.crawlIntervalMinutes ?? "—"}분. 한 번의 수집을 마친 뒤 기다리는 시간입니다. {data?.deployment?.cloud ? "서버 실행 중에 작동합니다." : "수집 프로그램이 실행 중일 때 적용됩니다."}</p>}
       </CardContent>
     </Card>
     <Card><CardHeader><CardTitle>설정 변경 방법</CardTitle></CardHeader>

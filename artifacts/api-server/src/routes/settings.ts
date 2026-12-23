@@ -2,6 +2,8 @@ import { Router, type IRouter } from "express";
 import { setKakaoApiKey, deleteKakaoApiKey, isKakaoApiKeySet, setNaverKeys } from "../lib/configStore";
 import { recordProviderHealth } from "../lib/providerHealth";
 import { logger } from "../lib/logger";
+import { requestNaverNews } from "../lib/naverSearchApi";
+import { readDailyCollection } from "../lib/dailyCollection";
 import axios from "axios";
 
 const router: IRouter = Router();
@@ -17,20 +19,16 @@ router.post("/settings/naver-key", async (req, res): Promise<void> => {
   let status: number | undefined;
   let verified = false;
   try {
-    const response = await axios.get("https://openapi.naver.com/v1/search/news.json", {
-      headers: { "X-Naver-Client-Id": id, "X-Naver-Client-Secret": secret },
-      params: { query: "노들섬", display: 1 },
-      timeout: 8000,
-      maxRedirects: 0,
-    });
+    const response = await requestNaverNews<{ items?: unknown }>(
+      { clientId: id, clientSecret: secret }, { query: "노들섬", display: 1 }, { timeout: 8000 });
     status = response.status;
     verified = status === 200 && Array.isArray(response.data?.items);
   } catch (err) {
     status = (err as { response?: { status?: number } })?.response?.status;
   }
   if (!verified) {
-    const reason = status === 401 ? "네이버가 인증을 거절했습니다(401). 같은 앱의 Client ID와 Client Secret인지 확인해 주세요."
-      : status === 403 ? "네이버가 접근을 거절했습니다(403). 네이버 개발자 센터에서 검색 API 이용 권한을 확인해 주세요."
+    const reason = status === 401 ? "네이버 개발자 센터와 API HUB 모두 인증을 거절했습니다(401). 같은 앱의 Client ID와 Client Secret인지, 그 앱에 뉴스 검색 API가 추가돼 있는지 확인해 주세요."
+      : status === 403 ? "네이버가 접근을 거절했습니다(403). 키를 발급받은 곳에서 검색 API 이용 권한을 확인해 주세요."
       : status === 429 ? "네이버 요청 한도에 도달했습니다(429). 잠시 후 다시 시도해 주세요."
       : "네이버 뉴스 검색 API 응답을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.";
     res.status(status === 401 || status === 403 ? 400 : 503).json({ error: `${reason} 기존 설정은 유지했습니다.` });
@@ -45,8 +43,9 @@ router.post("/settings/naver-key", async (req, res): Promise<void> => {
 });
 
 // GET /api/settings — returns current config status (never exposes keys)
-router.get("/settings", (_req, res): void => {
+router.get("/settings", async (_req, res): Promise<void> => {
   const kakaoSet = isKakaoApiKeySet();
+  const daily = await readDailyCollection().catch(() => undefined);
   res.json({
     naverApi: { configured: !!(process.env.NAVER_CLIENT_ID && process.env.NAVER_CLIENT_SECRET) },
     ai: { configured: !!process.env.ANTHROPIC_API_KEY },
@@ -58,6 +57,7 @@ router.get("/settings", (_req, res): void => {
       historicalAuditEnabled: !!process.env.AUTO_AUDIT_START_DATE,
       revision: process.env.RENDER_GIT_COMMIT || null,
     },
+    dailyCollection: daily ? { finishedAt: daily.finishedAt, status: daily.status, range: daily.range, collected: daily.collected } : null,
     crawlIntervalMinutes: Number(process.env.CRAWL_INTERVAL_MINUTES || 30),
     kakaoApiKey: {
       configured: kakaoSet,

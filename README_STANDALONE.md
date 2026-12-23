@@ -1,6 +1,6 @@
 # 노들섬 뉴스 모니터 — 독립 실행 안내
 
-Render 웹서비스와 Neon PostgreSQL 배포는 **수집 버튼을 누를 때만 실행하는 수동 방식**입니다. [배포 안내](docs/RENDER_DEPLOYMENT.md)를 참고하세요. 아래 Windows 자동 수집 방식과 검증 기록은 별도 구성의 당시 결과이며 현재 배포 상태와 구분합니다.
+Render 웹서비스와 Neon PostgreSQL 배포는 **매일 한 번 GitHub 예약 실행으로 최근 기사를 모으고**, 필요한 기간은 수집 버튼으로 직접 요청합니다. [배포 안내](docs/RENDER_DEPLOYMENT.md)를 참고하세요. 아래 Windows 자동 수집 방식과 검증 기록은 별도 구성의 당시 결과이며 현재 배포 상태와 구분합니다.
 
 ## Windows 실행
 
