@@ -12,6 +12,7 @@ import { googleFeedUrl, kstDate, mapConcurrent, parseRssPublishedAt, shiftDate, 
 import { COLLECTION_KEYWORDS, GOOGLE_NEWS_QUERY } from "./newsRelevance";
 import { fetchRssFeed } from "./rssFeedCache";
 import { requestGoogleRss, GoogleRssCircuitOpenError } from "./googleRssPolicy";
+import { requestNaverNews } from "./naverSearchApi";
 import { loadOfficialFeed, coverageForRange, type OfficialFeedItem } from "./sourceFeeds";
 
 const TIMEOUT_MS = 30000;
@@ -212,18 +213,11 @@ async function fetchNaverNewsPage(
   clientId: string,
   clientSecret: string,
 ): Promise<NaverNewsResponse> {
-  const response = await withRetry<AxiosResponse<NaverNewsResponse>>(() => axios.get<NaverNewsResponse>(
-    "https://openapi.naver.com/v1/search/news.json",
-    {
-      params: { query, display, start, sort: "date" },
-      maxRedirects: 0,
-      headers: {
-        "X-Naver-Client-Id": clientId,
-        "X-Naver-Client-Secret": clientSecret,
-      },
-      timeout: TIMEOUT_MS,
-    },
-  ));
+  const response = await requestNaverNews<NaverNewsResponse>(
+    { clientId, clientSecret },
+    { query, display, start, sort: "date" },
+    { timeout: TIMEOUT_MS, attempt: (run) => withRetry(run) },
+  );
   return { ...response.data, items: response.data.items || [] };
 }
 
@@ -349,9 +343,9 @@ async function crawlNaverQuery(
       // Only report the status. Request objects and error messages can include credentials.
       httpStatus = (err as { response?: { status?: number } })?.response?.status;
       error = httpStatus === 401
-        ? "HTTP 401 인증 거절. 설정에서 네이버 Client ID와 Client Secret을 확인해 주세요."
+        ? "HTTP 401 인증 거절. 네이버 개발자 센터와 API HUB 모두 이 키를 받지 않았습니다. 설정에서 Client ID와 Client Secret을 확인해 주세요."
         : httpStatus === 403
-          ? "HTTP 403 접근 거절. 네이버 개발자 센터에서 검색 API 이용 권한을 확인해 주세요."
+          ? "HTTP 403 접근 거절. 키를 발급받은 곳(네이버 개발자 센터 또는 API HUB)에서 검색 API 이용 권한을 확인해 주세요."
           : `${httpStatus ? `HTTP ${httpStatus}` : "네트워크 오류"} (시작 위치 ${pageStart})`;
       warnSource("네이버 API", `"${query}" ${error}`);
       break;

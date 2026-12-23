@@ -12,7 +12,8 @@ import {
 import { runCrawlJob } from "../lib/crawlOrchestrator";
 import { runBulkCrawlJob } from "../lib/bulkCrawlOrchestrator";
 import { logger } from "../lib/logger";
-import { isShuttingDown, startTrackedJob } from "../lib/lifecycle";
+import { isShuttingDown, runningJobIds, startTrackedJob } from "../lib/lifecycle";
+import { dailyRange, readDailyCollection, runDailyCollection } from "../lib/dailyCollection";
 import { isHistoricalJob } from "../lib/crawlLock";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -105,6 +106,37 @@ router.post("/crawl/start", async (req, res): Promise<void> => {
   });
 
   res.json({ jobId });
+});
+
+// POST /crawl/daily — called once a day by the GitHub schedule. The server
+// picks the dates, so a missed day is included in the next run.
+router.post("/crawl/daily", async (_req, res): Promise<void> => {
+  if (isShuttingDown()) { res.status(503).json({ error: "서버가 재시작 중입니다. 잠시 후 다시 시도해 주세요." }); return; }
+  if (runningJobIds().some(id => !isHistoricalJob(id))) {
+    res.status(409).json({ error: "이미 요청한 수집이 대기 중이거나 실행 중입니다." }); return;
+  }
+  const jobId = uuidv4();
+  let range: { start: string; end: string };
+  try {
+    range = dailyRange(new Date(), (await readDailyCollection())?.coveredUntil);
+    await db.insert(crawlJobsTable).values({
+      id: jobId, status: "running", collected: 0, duplicates: 0, total: 0, progress: 0,
+      currentSource: "매일 자동 수집 준비 중…",
+      error: `수집 기간 ${range.start} ~ ${range.end}`,
+    });
+  } catch (err) {
+    logger.error({ err, jobId }, "Unable to create daily crawl job");
+    res.status(503).json({ error: "수집 작업 저장소가 준비되지 않았습니다. 잠시 후 다시 시도해 주세요." });
+    return;
+  }
+  void startTrackedJob(jobId, () => runDailyCollection(jobId, range), async (err) => {
+    logger.error({ err, jobId }, "Daily crawl job crashed");
+    await db.update(crawlJobsTable)
+      .set({ status: "error", error: String(err) })
+      .where(eq(crawlJobsTable.id, jobId))
+      .catch(() => {});
+  });
+  res.json({ jobId, startDate: range.start, endDate: range.end });
 });
 
 // POST /crawl/bulk-start — month-by-month bulk crawl

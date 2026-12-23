@@ -41,7 +41,7 @@ test("Naver distinguishes missing keys, rejected authentication, and restored ac
     calls = 0;
     const warnings: string[] = [];
     assert.deepEqual(await crawlWarnings.run(warnings, run), []);
-    assert.equal(calls, 1, "the remaining keywords would reuse the rejected credentials");
+    assert.equal(calls, 2, "each key service once; the remaining keywords would reuse the rejected credentials");
     const health = (await readProviderHealth()).naver_api;
     assert.equal(health.status, "error");
     assert.equal(health.httpStatus, code);

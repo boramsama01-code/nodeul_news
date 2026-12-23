@@ -271,11 +271,11 @@ export default function Crawl() {
       <div className="flex items-start gap-2.5 p-3.5 rounded-lg bg-accent/60 border border-accent text-accent-foreground text-sm">
         <Clock className="w-4 h-4 shrink-0 mt-0.5" />
         <div>
-          <span className="font-medium">{manualCloud ? "버튼을 눌러 수집" : "수집 방식"}</span>
+          <span className="font-medium">{manualCloud ? "매일 아침 자동 수집" : "수집 방식"}</span>
           <span className="text-muted-foreground ml-1.5">— {manualCloud
             ? configuration?.deployment?.historicalAuditEnabled
-              ? "날짜를 선택해 수집을 요청하세요. 과거 기사 자동 재점검이 진행 중이면 현재 월을 마친 뒤 요청한 수집을 시작합니다."
-              : "날짜를 선택하고 아래 수집 버튼을 눌러 주세요. 긴 수집은 이 화면을 열어두고 완료를 확인해 주세요."
+              ? "최근 기사는 매일 한 번 자동으로 모읍니다. 다른 기간은 날짜를 선택해 요청하세요. 과거 기사 자동 재점검이 진행 중이면 현재 월을 마친 뒤 요청한 수집을 시작합니다."
+              : "최근 기사는 매일 한 번 자동으로 모읍니다. 다른 기간은 날짜를 선택하고 아래 수집 버튼을 눌러 주세요. 긴 수집은 이 화면을 열어두고 완료를 확인해 주세요."
             : configuration
               ? `자동 수집 프로그램이 실행 중일 때는 ${configuration.crawlIntervalMinutes}분 간격으로 최근 기간을 확인합니다. 아래 이력에서 실제 실행 여부를 확인하세요.`
               : "설정 화면에서 자동 수집 여부를 확인할 수 있습니다. 아래 버튼으로 필요한 기간을 직접 수집할 수 있습니다."}</span>
