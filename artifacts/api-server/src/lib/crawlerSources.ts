@@ -446,14 +446,45 @@ export async function crawlGoogleNews(
 
 // ── Daum 뉴스 웹 스크래핑 ────────────────────────────────────────────────
 // Kakao /v2/search/news API는 폐기됨 → search.daum.net 직접 스크래핑
-// 구조: .item-title > strong.tit-g > a (href=v.daum.net URL, text=제목)
-//       URL 패턴 /v/YYYYMMDDXXXXXXXX 에서 날짜 추출
+// 현재 구조(2026-12 확인): ul.list_news > li, 제목 a.tit_main, 요약 a.desc,
+//       언론사 .item-writer .txt_info, 날짜 span.txt_docinfo
+// 이전 구조: .item-title > strong.tit-g > a — 되돌아올 수 있어 함께 읽는다.
+// 날짜는 v.daum.net URL의 /v/YYYYMMDD…에서, 없으면 표시된 날짜에서 추출
 const DAUM_QUERIES = COLLECTION_KEYWORDS;
 const DAUM_HEADERS = {
   "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
   "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.8",
   Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 };
+
+export interface DaumCard { url: string; title: string; content: string; press: string; dateText: string; signature: string }
+
+export function extractDaumCards(html: string): DaumCard[] {
+  const $ = cheerio.load(html);
+  const current = $("ul.list_news > li").toArray().filter(el => $(el).find("a.tit_main").length > 0);
+  if (current.length) return current.map(el => {
+    const card = $(el), a = card.find("a.tit_main").first();
+    return {
+      url: a.attr("href") ?? "",
+      title: a.text().trim(),
+      content: card.find(".desc").first().text().trim(),
+      press: card.find(".item-writer .txt_info, .area_tit .txt_info").first().text().trim(),
+      dateText: card.find("span.txt_docinfo").text(),
+      signature: card.text(),
+    };
+  });
+  return $(".item-title").toArray().map(el => {
+    const card = $(el), a = card.find("a").first(), bundle = card.parent().parent();
+    return {
+      url: a.attr("href") ?? "",
+      title: a.text().trim(),
+      content: bundle.find(".item-contents .conts-desc").text().trim(),
+      press: card.closest("li").find("a.item-writer .txt_info").first().text().trim(),
+      dateText: card.closest("li").find(".item-contents .gem-subinfo, .item-contents .txt_info, .gem-subinfo").text(),
+      signature: bundle.text(),
+    };
+  });
+}
 
 async function crawlDaumWebForMonth(
   query: string,
@@ -492,7 +523,7 @@ async function crawlDaumWebForMonth(
         break;
       }
       const $ = cheerio.load(resp.data as string);
-      const items = $(".item-title");
+      const items = extractDaumCards(resp.data as string);
       if (page === 1 && (items.length || /검색결과가 없습니다|검색 결과가 없습니다|검색된 결과가 없습니다/.test($.text()))) await recordProviderHealth('daum_web', {status:'ok', reason:items.length?'검색 기사 요소 추출 확인':'해당 기간 검색 결과 없음', httpStatus:200, checkedAt:new Date().toISOString()});
       if (items.length === 0) {
         if (page === 1 && !/검색결과가 없습니다|검색 결과가 없습니다|검색된 결과가 없습니다/.test($.text())) {
@@ -503,9 +534,7 @@ async function crawlDaumWebForMonth(
 
       // A later result can contain a better snippet for the same URL. Stop only
       // when the actual result page repeats, independently of accepted URLs.
-      const pageSignature = JSON.stringify(items.toArray().map(el => [
-        $(el).find("a").first().attr("href"), $(el).parent().parent().text(),
-      ]));
+      const pageSignature = JSON.stringify(items.map(item => [item.url, item.signature]));
       if (seenPages.has(pageSignature)) {
         warnSource("다음", "동일 페이지 반복으로 페이지 탐색 중단 (일부 기사 누락 가능)");
         break;
@@ -513,18 +542,14 @@ async function crawlDaumWebForMonth(
       seenPages.add(pageSignature);
       let outOfRangeCount = 0;
 
-      items.each((_, el) => {
-        const a     = $(el).find("a").first();
-        const url   = a.attr("href") ?? "";
-        const title = a.text().trim();
-
+      items.forEach(({ url, title, content, press: pressName, dateText }) => {
         if (!url || !title || !isValidUrl(url)) return;
 
         if (seenUrls.has(url)) return;
 
         // Extract date from v.daum.net URL: /v/YYYYMMDDXXXXXXXXX
         const dateM = url.match(/\/v\/(\d{4})(\d{2})(\d{2})\d+/);
-        const dateStr = dateM ? `${dateM[1]}-${dateM[2]}-${dateM[3]}` : parseNaverDateText($(el).closest("li").find(".item-contents .gem-subinfo, .item-contents .txt_info, .gem-subinfo").text());
+        const dateStr = dateM ? `${dateM[1]}-${dateM[2]}-${dateM[3]}` : parseNaverDateText(dateText);
         if (!dateStr) { warnSource("다음", "발행일을 추출할 수 없는 기사 제외"); return; }
         const pubDate = new Date(`${dateStr}T12:00:00+09:00`);
         // Date can normalize impossible dates (for example February 30). Such
@@ -533,13 +558,6 @@ async function crawlDaumWebForMonth(
 
         if (pubDate > end) return;
         if (pubDate < start) { outOfRangeCount++; return; }
-
-        // Get content snippet from sibling .item-contents
-        const bundle  = $(el).parent().parent(); // item-bundle-mid
-        const content = bundle.find(".item-contents .conts-desc").text().trim();
-
-        // 원본 언론사명: 기사 항목(li) 내 a.item-writer .txt_info
-        const pressName = $(el).closest("li").find("a.item-writer .txt_info").first().text().trim();
 
         const cleanTitle   = stripHtml(title);
         const cleanContent = stripHtml(content);
