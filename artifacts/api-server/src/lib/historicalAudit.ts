@@ -11,6 +11,7 @@ import { logger } from "./logger";
 import { validateDateRange } from "./crawlRuntime";
 import { readState, writeState } from "./persistentState";
 import { isShuttingDown, markJobActive } from "./lifecycle";
+import { readProviderHealth } from "./providerHealth";
 
 interface MonthRange {
   key: string;
@@ -32,6 +33,8 @@ export interface HistoricalAuditProgress {
   failedCrawlMonths: Record<string, string>;
   failedPublisherMonths: Record<string, string>;
   crawlAttempts: Record<string, number>;
+  // KST day of the newest month crawl. At most one month is searched per day.
+  lastCrawlDay?: string;
   // Only incomplete months need retry accounting. Older v3 checkpoints only
   // counted completed months and had no candidate history for partial ones.
   countedOccurrences?: Record<string, Record<string, number>>;
@@ -46,6 +49,33 @@ export interface HistoricalAuditProgress {
 
 function todayKst(): string {
   return new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10);
+}
+
+// A portal that hides part of a month leaves it "partial" for good, so without
+// a limit every server start searched all months again until Naver and Daum
+// asked for a CAPTCHA, which also stopped the collection of new articles.
+export const MAX_MONTH_ATTEMPTS = 10;
+
+export function nextAuditMonth<T extends { key: string }>(
+  months: T[],
+  progress: Pick<HistoricalAuditProgress, "crawledMonths" | "crawlAttempts" | "lastCrawlDay">,
+  state: { today: string; portalResting: boolean },
+): T | undefined {
+  if (state.portalResting || progress.lastCrawlDay === state.today) return undefined;
+  return openAuditMonths(months, progress)[0];
+}
+
+// Fewest attempts first; equal counts retain chronological order.
+export function openAuditMonths<T extends { key: string }>(
+  months: T[], progress: Pick<HistoricalAuditProgress, "crawledMonths" | "crawlAttempts">,
+): T[] {
+  return months
+    .filter((month) => !progress.crawledMonths.includes(month.key) && (progress.crawlAttempts[month.key] ?? 0) < MAX_MONTH_ATTEMPTS)
+    .sort((a, b) => (progress.crawlAttempts[a.key] ?? 0) - (progress.crawlAttempts[b.key] ?? 0));
+}
+
+export function portalResting(health: Record<string, { blockedUntil?: string } | undefined>, now = Date.now()): boolean {
+  return ["naver_web", "daum_web"].some((name) => Date.parse(health[name]?.blockedUntil ?? "") > now);
 }
 
 function monthRanges(startDate: string, endDate: string): MonthRange[] {
@@ -259,40 +289,34 @@ export async function startConfiguredHistoricalAudit(): Promise<void> {
     await saveProgress(stateKey, progress);
   }
 
-  for (let pass = 1; pass <= 2; pass++) {
-    // On resume, visit months that have not yet had a turn before retrying
-    // early partial months. Equal attempt counts retain chronological order.
-    const pending = months.filter((month) => !progress.crawledMonths.includes(month.key))
-      .sort((a, b) => (progress.crawlAttempts[a.key] ?? 0) - (progress.crawlAttempts[b.key] ?? 0));
-    if (pending.length === 0) break;
+  const resting = portalResting(await readProviderHealth().catch(() => ({})));
+  const month = nextAuditMonth(months, progress, { today: todayKst(), portalResting: resting });
+  if (month) {
+    if (isShuttingDown()) { await markInterrupted(jobId); return; }
+    progress.crawlAttempts[month.key] = (progress.crawlAttempts[month.key] ?? 0) + 1;
+    progress.lastCrawlDay = todayKst();
+    // Saved before the search so a restart in the middle cannot repeat it today.
+    await saveProgress(stateKey, progress);
+    await db.update(crawlJobsTable).set({
+      status: "running",
+      progress: 5 + Math.floor(70 * (months.length - openAuditMonths(months, progress).length) / Math.max(months.length, 1)),
+      ...auditCounts(progress),
+      currentSource: `${month.label} 재점검 (하루 한 달씩, 7일 단위 순차 수집)…`,
+      error: "",
+    }).where(eq(crawlJobsTable.id, jobId));
 
-    for (const [index, month] of pending.entries()) {
-      if (isShuttingDown()) { await markInterrupted(jobId); return; }
-      const ordinal = months.length - pending.length + index;
-      progress.crawlAttempts[month.key] = (progress.crawlAttempts[month.key] ?? 0) + 1;
-      await db.update(crawlJobsTable).set({
-        status: "running",
-        progress: pass === 1 ? 5 + Math.floor(55 * ordinal / months.length) : 60 + Math.floor(17 * index / pending.length),
-        ...auditCounts(progress),
-        currentSource: `${month.label} 재점검 ${pass === 1 ? "" : "재시도 "}(7일 단위 순차 수집)…`,
-        error: "",
-      }).where(eq(crawlJobsTable.id, jobId));
-
-      try {
-        await runBulkCrawlJob(jobId, month.start, month.end, { audit: auditMonthReporter(progress, month.key) });
-      } catch (error) {
-        progress.failedCrawlMonths[month.key] = error instanceof Error ? error.message : String(error);
-        logger.error({ jobId, month: month.key, error: progress.failedCrawlMonths[month.key] }, "Historical month crawl failed");
-      }
-
-      await saveProgress(stateKey, progress);
-      await db.update(crawlJobsTable).set({
-        ...auditCounts(progress),
-        currentSource: `${month.label} ${progress.failedCrawlMonths[month.key] ? "일부 미확인" : "점검 완료"} · 다음 단계 준비 중…`,
-      }).where(eq(crawlJobsTable.id, jobId));
-      await logCoverage(`after-crawl-${month.key}`, month.start, month.end);
-      await sleepWithJitter(pass === 1 ? 9000 : 15000, pass === 1 ? 13000 : 22000);
+    try {
+      await runBulkCrawlJob(jobId, month.start, month.end, { audit: auditMonthReporter(progress, month.key) });
+    } catch (error) {
+      progress.failedCrawlMonths[month.key] = error instanceof Error ? error.message : String(error);
+      logger.error({ jobId, month: month.key, error: progress.failedCrawlMonths[month.key] }, "Historical month crawl failed");
     }
+
+    await saveProgress(stateKey, progress);
+    await logCoverage(`after-crawl-${month.key}`, month.start, month.end);
+    await sleepWithJitter(9000, 13000);
+  } else {
+    logger.info({ jobId, resting, lastCrawlDay: progress.lastCrawlDay }, "Historical month crawl skipped");
   }
 
   for (const month of months) {
@@ -326,9 +350,10 @@ export async function startConfiguredHistoricalAudit(): Promise<void> {
   }
 
   await logCoverage("after", startDate, endDate);
-  const incompleteCrawls = months.filter((month) => !progress.crawledMonths.includes(month.key)).map((month) => month.key);
+  const openMonths = openAuditMonths(months, progress).map((month) => month.key);
+  const limitedMonths = months.filter((month) => !progress.crawledMonths.includes(month.key) && !openMonths.includes(month.key)).map((month) => month.key);
   const incompletePublishers = months.filter((month) => !progress.publisherMonths.includes(month.key)).map((month) => month.key);
-  const complete = incompleteCrawls.length === 0 && incompletePublishers.length === 0;
+  const complete = openMonths.length === 0 && incompletePublishers.length === 0;
   if (complete) {
     progress.finishedAt = new Date().toISOString();
     await saveProgress(stateKey, progress);
@@ -340,13 +365,14 @@ export async function startConfiguredHistoricalAudit(): Promise<void> {
     `신규 ${progress.collected}, 중복 ${progress.duplicates}`,
     progress.untrackedMonths?.length ? `이전 버전에서 일부만 수집한 달의 당시 건수는 집계에서 제외됩니다 (${progress.untrackedMonths.join(", ")}).` : "",
     `언론사명 확인 ${progress.publisherScanned}, 식별 ${progress.publisherResolved}, 미식별 ${progress.publisherUnresolved}, 오류 ${progress.publisherErrors}`,
-    incompleteCrawls.length ? `재시도 필요 월: ${incompleteCrawls.join(", ")}` : "",
+    openMonths.length ? `하루 한 달씩 이어서 확인할 월: ${openMonths.join(", ")}` : "",
+    openMonths.length && resting ? "포털이 사람 확인을 요구해 요청을 쉬는 중입니다. 쉬는 시간이 끝난 뒤 이어갑니다." : "",
+    limitedMonths.length ? `${MAX_MONTH_ATTEMPTS}번 확인해 더 반복하지 않는 월(일부 수집처 미확인): ${limitedMonths.join(", ")}` : "",
     incompletePublishers.length ? `언론사 보정 재시도 필요 월: ${incompletePublishers.join(", ")}` : "",
   ].filter(Boolean).join("\n");
 
   await db.update(crawlJobsTable).set({
-    // Months that ended partial (blocked portals) are retried on the next
-    // start; the run itself is partial, not an error.
+    // Open months continue one per day; the run itself is partial, not an error.
     status: complete ? "done" : "partial",
     progress: 100,
     ...auditCounts(progress),

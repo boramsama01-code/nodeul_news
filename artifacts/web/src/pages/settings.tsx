@@ -47,7 +47,7 @@ export default function SettingsPage() {
   const manualCloud = data?.deployment?.cloud === true && !data.deployment.schedulerEnabled;
   const daily = data?.dailyCollection;
   const manualDescription = `매일 아침 한 번, GitHub 예약 실행이 서버를 깨워 최근 기사를 자동으로 수집합니다. ${data?.deployment?.historicalAuditEnabled
-    ? "서버 시작 시 미완료된 과거 기사 재점검도 이어갑니다. "
+    ? "아직 덜 확인된 과거 기사는 하루 한 달씩 이어서 재점검합니다. "
     : ""}날짜를 지정해 직접 수집할 수도 있습니다.`;
   const dailyStatus = daily
     ? `마지막 자동 수집: ${new Date(daily.finishedAt).toLocaleString("ko-KR", {timeZone:"Asia/Seoul"})} · ${daily.range.start} ~ ${daily.range.end} · 신규 ${daily.collected}건${daily.status === "done" ? "" : daily.status === "partial" ? " (일부 수집처 미확인)" : " (오류)"}`
