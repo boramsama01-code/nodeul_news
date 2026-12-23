@@ -1,3 +1,4 @@
+import { DailyCollectionAlert } from "@/components/daily-collection-alert";
 import { RelevanceReview } from "@/components/relevance-review";
 import React, { useState, useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -106,6 +107,7 @@ export default function Crawl() {
   const { data: configuration } = useQuery<{
     crawlIntervalMinutes: number;
     deployment?: { cloud: boolean; trial: boolean; schedulerEnabled: boolean; historicalAuditEnabled?: boolean };
+    dailyCollection?: { finishedAt: string } | null;
   }>({
     queryKey: ["settings"],
     queryFn: async () => {
@@ -267,6 +269,8 @@ export default function Crawl() {
         <h2 className="text-2xl font-bold tracking-tight">데이터 수집</h2>
         <p className="text-sm text-muted-foreground mt-0.5">네이버 공식 API · 포털 웹검색 · 구글뉴스 · 언론사 RSS를 함께 확인하고, 막힌 기간은 URL·빅카인즈 가져오기로 보완합니다.</p>
       </div>
+
+      <DailyCollectionAlert cloud={manualCloud} finishedAt={configuration?.dailyCollection?.finishedAt} />
 
       <div className="flex items-start gap-2.5 p-3.5 rounded-lg bg-accent/60 border border-accent text-accent-foreground text-sm">
         <Clock className="w-4 h-4 shrink-0 mt-0.5" />

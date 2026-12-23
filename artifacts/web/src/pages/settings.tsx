@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { DailyCollectionAlert } from "@/components/daily-collection-alert";
 
 interface Configuration {
   naverApi: { configured: boolean };
@@ -55,6 +56,7 @@ export default function SettingsPage() {
     <h2 className="text-2xl font-bold">운영 설정</h2>
     {data?.deployment?.revision && <p className="text-sm text-muted-foreground">현재 운영 버전: {data.deployment.revision.slice(0, 7)}</p>}
     {isError && <p role="alert">서버 설정을 불러오지 못했습니다.</p>}
+    <DailyCollectionAlert cloud={manualCloud} finishedAt={daily?.finishedAt} />
     {data?.deployment?.trial && <Card className="border-amber-300 bg-amber-50"><CardHeader><CardTitle>무료 시험 운영 중</CardTitle></CardHeader>
       <CardContent className="space-y-2 text-sm text-amber-950">
         <p>15분 동안 외부 요청이 없으면 서버가 절전 상태로 전환됩니다. 다시 접속하면 서버가 깨어나며 첫 화면이 열리기까지 약 1분 걸릴 수 있습니다.</p>
